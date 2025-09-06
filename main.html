@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Soccer Side-Scroller (Matrix-Driven)</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #0b1220; color: #eaf2ff; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, 'Helvetica Neue', Arial, 'Noto Sans', 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol'; }
+    #wrap { display: grid; place-items: center; gap: 8px; padding: 12px; }
+    canvas { background: linear-gradient(#99d0ff, #bfe7ff 40%, #c7ffd1 40%, #88d28f 41%); box-shadow: 0 10px 30px rgba(0,0,0,.35); border-radius: 14px; image-rendering: pixelated; }
+    .hud { display:flex; gap:12px; align-items:center; justify-content:center; font-weight:600; }
+    .pill { background:#14213d; padding:6px 10px; border-radius:999px; box-shadow: inset 0 0 0 1px #243b65; }
+    .btn { cursor:pointer; user-select:none; background:#1c2b4a; padding:6px 10px; border-radius:8px; box-shadow: 0 2px 0 #0f1a31; border:1px solid #2d4576; }
+    .legend { font-size: 12px; opacity:.8; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div class="hud">
+      <div class="pill">Balls: <span id="balls">0</span>/<span id="ballsTotal">0</span></div>
+      <div class="pill">Status: <span id="status">Enter the net to score!</span></div>
+      <div class="btn" id="restart">Restart</div>
+    </div>
+    <canvas id="game" width="960" height="540"></canvas>
+    <div class="legend">Controls: ← → or A/D to move • Space or W to jump • R to restart</div>
+  </div>
+
+  <script>
+  // Physics tuned for higher reach
+  const TILE = 32;
+  const GRAVITY = 0.58;           // slightly lighter gravity
+  const MOVE_SPEED = 3.0;
+  const JUMP_VELOCITY = -14.2;    // higher jump to reach platforms/balls
+  const MAX_FALL = 18;
+  const COYOTE_FRAMES = 6;        // a few frames of leniency after leaving an edge
+  const JUMP_BUFFER_FRAMES = 6;   // buffer jump input just before landing
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hudBalls = document.getElementById('balls');
+  const hudBallsTotal = document.getElementById('ballsTotal');
+  const hudStatus = document.getElementById('status');
+  document.getElementById('restart').onclick = () => loadLevel(currentLevelIndex);
+
+  const keys = new Set();
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    keys.add(k);
+    if([' ','arrowup','w'].includes(k)) { e.preventDefault(); if (level) level.player.jumpBuffer = JUMP_BUFFER_FRAMES; }
+  });
+  window.addEventListener('keyup',   (e) => { keys.delete(e.key.toLowerCase()); });
+
+  const LEVELS = [
+    [
+      "........................................................................................................",
+      "........................................................................................................",
+      ".................................................o......................................................",
+      "..................................................o.....................................................",
+      "...................................................o....................................................",
+      "..............................................................o.........................................",
+      "....................o............................................o......................................",
+      "..............o.........................................................................................",
+      "......................................................#####............................................",
+      ".............====.........................................................====.........................",
+      ".........................................................o.............................................",
+      ".................o......................................................................................",
+      ".......P..................................................................................K........G...",
+      "#########################################..###########################..###############################..",
+      "#########################################..###########################..###############################.."
+    ]
+  ];
+
+  let level = null;
+  let currentLevelIndex = 0;
+  let cameraX = 0;
+
+  const COLORS = {
+    bgHill: '#8dd694',
+    ground: '#2f4f2e',
+    blockTop: '#3d6e3b',
+    platform: '#6b8e23',
+    player: '#ffd166',
+    keeper: '#ef476f',
+    ball: '#ffffff',
+    goalPost: '#f1f1f1',
+    goalNet: '#d1d1d180'
+  };
+
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+  function rectsOverlap(a, b) { return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.h + a.y > b.y; }
+  function makeAABB(x,y,w,h){ return {x,y,w,h}; }
+
+  function parseLevel(matrix) {
+    const rows = matrix.length;
+    const cols = matrix[0].length;
+    const solids = new Set(['#','=']);
+
+    const tiles = [];
+    const balls = [];
+    let player = null;
+    let goalRect = null;   // full goal area (posts + net)
+    let scoreRect = null;  // inside-the-net zone for scoring
+    let keeper = null;
+
+    for (let y=0; y<rows; y++) {
+      tiles[y] = [];
+      for (let x=0; x<cols; x++) {
+        const ch = matrix[y][x];
+        tiles[y][x] = ch;
+        if (ch === 'P') {
+          player = {
+            x: x*TILE, y: y*TILE - 1, w: 26, h: 30,
+            vx: 0, vy: 0, onGround: false, spawnX: x*TILE, spawnY: y*TILE - 1, collected: 0,
+            coyote: 0, jumpBuffer: 0
+          };
+          tiles[y][x] = '.';
+        }
+        if (ch === 'o') {
+          balls.push({ x: x*TILE + TILE/2, y: y*TILE + TILE/2, r: 8, taken: false });
+          tiles[y][x] = '.';
+        }
+        if (ch === 'G') {
+          goalRect = makeAABB(x*TILE, (y-1)*TILE, TILE, TILE*2);
+          // inset to create a scoring zone fully inside the posts
+          scoreRect = makeAABB(goalRect.x + 8, goalRect.y + 4, goalRect.w - 16, goalRect.h - 8);
+          tiles[y][x] = '.';
+        }
+        if (ch === 'K') {
+          keeper = { x: x*TILE - TILE, y: y*TILE - 16, w: 28, h: 40, vx: 0, vy: 0, patrolY: (y-2)*TILE, patrolH: 2*TILE };
+          tiles[y][x] = '.';
+        }
+      }
+    }
+
+    const levelWidth = cols * TILE;
+    const levelHeight = rows * TILE;
+    return { rows, cols, solids, tiles, balls, player, goalRect, scoreRect, keeper, width: levelWidth, height: levelHeight, complete: false };
+  }
+
+  function isSolidAt(px, py) {
+    const tx = Math.floor(px / TILE);
+    const ty = Math.floor(py / TILE);
+    if (ty < 0 || ty >= level.rows || tx < 0 || tx >= level.cols) return true;
+    const ch = level.tiles[ty][tx];
+    return level.solids.has(ch);
+  }
+
+  function collideEntity(e) {
+    // Horizontal
+    e.x += e.vx;
+    if (e.vx > 0) {
+      if (isSolidAt(e.x + e.w, e.y) || isSolidAt(e.x + e.w, e.y + e.h - 1)) {
+        e.x = Math.floor((e.x + e.w) / TILE) * TILE - e.w - 0.01;
+        e.vx = 0;
+      }
+    } else if (e.vx < 0) {
+      if (isSolidAt(e.x, e.y) || isSolidAt(e.x, e.y + e.h - 1)) {
+        e.x = Math.floor(e.x / TILE + 1) * TILE + 0.01;
+        e.vx = 0;
+      }
+    }
+
+    // Vertical
+    e.vy = clamp(e.vy + GRAVITY, -999, MAX_FALL);
+    e.y += e.vy;
+    if (e.vy > 0) {
+      if (isSolidAt(e.x + 2, e.y + e.h) || isSolidAt(e.x + e.w - 2, e.y + e.h)) {
+        e.y = Math.floor((e.y + e.h) / TILE) * TILE - e.h - 0.01;
+        e.vy = 0; e.onGround = true; if (e.coyote !== undefined) e.coyote = COYOTE_FRAMES; 
+      } else { e.onGround = false; }
+    } else if (e.vy < 0) {
+      if (isSolidAt(e.x + 2, e.y) || isSolidAt(e.x + e.w - 2, e.y)) {
+        e.y = Math.floor(e.y / TILE + 1) * TILE + 0.01;
+        e.vy = 0;
+      }
+    }
+  }
+
+  function updatePlayer(dt) {
+    const p = level.player;
+    const left = keys.has('arrowleft') || keys.has('a');
+    const right = keys.has('arrowright') || keys.has('d');
+
+    // Input state
+    p.vx = 0;
+    if (left) p.vx = -MOVE_SPEED;
+    if (right) p.vx = MOVE_SPEED;
+
+    // Coyote time / jump buffer
+    if (p.coyote > 0) p.coyote--;
+    if (p.jumpBuffer > 0) p.jumpBuffer--;
+
+    const wantsJump = keys.has(' ') || keys.has('w') || keys.has('arrowup') || p.jumpBuffer > 0;
+    if (wantsJump && (p.onGround || p.coyote > 0)) {
+      p.vy = JUMP_VELOCITY;
+      p.onGround = false; p.coyote = 0; p.jumpBuffer = 0;
+    }
+
+    collideEntity(p);
+
+    // Collect balls
+    for (const b of level.balls) {
+      if (!b.taken) {
+        const dx = (p.x + p.w/2) - b.x;
+        const dy = (p.y + p.h/2) - b.y;
+        if (dx*dx + dy*dy < (b.r + 8)*(b.r + 8)) {
+          b.taken = true; p.collected++;
+        }
+      }
+    }
+
+    // Keeper collision -> respawn
+    if (level.keeper) {
+      const k = level.keeper;
+      if (rectsOverlap({x:p.x,y:p.y,w:p.w,h:p.h}, {x:k.x,y:k.y,w:k.w,h:k.h})) {
+        respawn();
+      }
+    }
+
+    // Win condition: entering the SCORE ZONE ends the level immediately
+    if (level.scoreRect && !level.complete) {
+      const s = level.scoreRect;
+      if (rectsOverlap({x:p.x,y:p.y,w:p.w,h:p.h}, s)) {
+        level.complete = true;
+        hudStatus.textContent = 'GOAL! Level complete.';
+        nextLevel();
+      } else {
+        hudStatus.textContent = `Enter the net to score! (Balls: ${p.collected}/${level.balls.length})`;
+      }
+    }
+
+    // Camera follow
+    cameraX = clamp(p.x + p.w/2 - canvas.width/2, 0, level.width - canvas.width);
+
+    // HUD
+    hudBalls.textContent = p.collected;
+  }
+
+  function updateKeeper(dt) {
+    const k = level.keeper; if (!k) return;
+    const p = level.player;
+
+    // Vertical patrol
+    const baseY = k.patrolY;
+    const range = k.patrolH;
+    k.y = baseY + (Math.sin(performance.now()/600) * range/2 + range/2);
+
+    // Horizontal reaction
+    const dist = Math.abs((p.x - k.x));
+    if (dist < 240) {
+      k.vx = Math.sign(p.x - k.x) * 1.8;
+    } else {
+      k.vx = 0;
+    }
+
+    k.x += k.vx;
+    // wall clamp
+    if (isSolidAt(k.x, k.y) || isSolidAt(k.x + k.w, k.y) || isSolidAt(k.x, k.y + k.h) || isSolidAt(k.x + k.w, k.y + k.h)) {
+      k.x -= k.vx; k.vx = 0;
+    }
+  }
+
+  function respawn() {
+    const p = level.player;
+    p.x = p.spawnX; p.y = p.spawnY; p.vx = 0; p.vy = 0; p.onGround = false; p.coyote = 0; p.jumpBuffer = 0;
+  }
+
+  function nextLevel() {
+    hudStatus.textContent = 'Loading next level...';
+    setTimeout(() => loadLevel((currentLevelIndex+1) % LEVELS.length), 750);
+  }
+
+  function draw() {
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const offsetX = Math.floor(cameraX);
+
+    // Background
+    ctx.save();
+    ctx.translate(-offsetX*0.4, 0);
+    ctx.fillStyle = COLORS.bgHill;
+    for (let i=0;i<8;i++) {
+      const x = i*300; const w = 220; const h = 120 + (i%3)*30;
+      ctx.fillRect(x, canvas.height - 200 - (i%2)*40, w, h);
+    }
+    ctx.restore();
+
+    // Tiles
+    const startCol = Math.floor(offsetX / TILE);
+    const endCol = Math.ceil((offsetX + canvas.width) / TILE);
+    for (let y=0; y<level.rows; y++) {
+      for (let x=startCol; x<Math.min(endCol, level.cols); x++) {
+        const ch = level.tiles[y][x];
+        const sx = x*TILE - offsetX; const sy = y*TILE;
+        if (ch === '#') {
+          ctx.fillStyle = COLORS.ground; ctx.fillRect(sx, sy, TILE, TILE);
+          ctx.fillStyle = COLORS.blockTop; ctx.fillRect(sx, sy, TILE, 6);
+        }
+        if (ch === '=') {
+          ctx.fillStyle = COLORS.platform; ctx.fillRect(sx, sy+10, TILE, 8);
+        }
+      }
+    }
+
+    // Goal + scoring zone visualization (subtle)
+    if (level.goalRect) {
+      const g = level.goalRect;
+      const gx = g.x - offsetX; const gy = g.y; const gw = g.w; const gh = g.h;
+      // posts
+      ctx.fillStyle = COLORS.goalPost;
+      ctx.fillRect(gx, gy, 6, gh);
+      ctx.fillRect(gx+gw-6, gy, 6, gh);
+      // net
+      ctx.fillStyle = COLORS.goalNet;
+      ctx.fillRect(gx+6, gy, gw-12, gh);
+
+      // optional: faint score zone outline
+      if (level.scoreRect) {
+        const s = level.scoreRect;
+        ctx.strokeStyle = '#ffffff22';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(s.x - offsetX, s.y, s.w, s.h);
+      }
+    }
+
+    // Balls
+    for (const b of level.balls) {
+      if (!b.taken) {
+        ctx.beginPath();
+        ctx.arc(b.x - offsetX, b.y, b.r, 0, Math.PI*2);
+        ctx.fillStyle = COLORS.ball; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = '#00000033'; ctx.stroke();
+      }
+    }
+
+    // Keeper
+    if (level.keeper) {
+      const k = level.keeper;
+      ctx.fillStyle = COLORS.keeper;
+      ctx.fillRect(k.x - offsetX, k.y, k.w, k.h);
+      ctx.fillStyle = '#222';
+      ctx.fillRect(k.x - offsetX + 4, k.y + 10, k.w - 8, 4);
+    }
+
+    // Player
+    const p = level.player;
+    ctx.fillStyle = COLORS.player;
+    ctx.fillRect(p.x - offsetX, p.y, p.w, p.h);
+    ctx.fillStyle = '#333';
+    ctx.fillRect(p.x - offsetX + 6, p.y + 12, p.w - 12, 4);
+
+    // HUD
+    hudBallsTotal.textContent = level.balls.length;
+  }
+
+  let lastTime = 0;
+  function loop(ts) {
+    const dt = Math.min(33, ts - lastTime); lastTime = ts;
+    if (!level) return requestAnimationFrame(loop);
+    updatePlayer(dt/16.67);
+    updateKeeper(dt/16.67);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function loadLevel(index) {
+    currentLevelIndex = index;
+    level = parseLevel(LEVELS[index]);
+    cameraX = 0;
+    hudBalls.textContent = 0; hudBallsTotal.textContent = level.balls.length;
+  }
+
+  // Restart via keyboard
+  window.addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'r') loadLevel(currentLevelIndex); });
+
+  // Init
+  loadLevel(0);
+  requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
+
